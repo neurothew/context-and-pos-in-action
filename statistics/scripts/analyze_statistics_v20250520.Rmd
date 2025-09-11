@@ -1,0 +1,776 @@
+---
+title: "analyze_statistics_v20250520"
+output: html_document
+---
+
+ACL paper textwidth = 16.0cm
+Single-column width = 7.70cm
+
+```{r}
+library(tidyverse)
+library(arrow)
+library(rstatix)
+library(emmeans)
+library(ggpubr)
+library(ez)
+library(xtable)
+library(lme4)
+library(lmerTest)
+library(ggstatsplot)
+library(ggsci)
+library(patchwork)
+library(gt)
+
+theme_pubrposter = function() {
+  # theme_pubr() + 
+  theme(
+    panel.background = element_rect(fill = "white"),
+    legend.background = element_rect(fill = "white"),
+    panel.grid.minor = element_line(colour = "grey95"),
+    panel.grid.major = element_line(colour = "grey95"), 
+    panel.ontop = F,
+    plot.title = element_text(size = 20), 
+    axis.title = element_text(size = 22), 
+    axis.text = element_text(size = 16),
+    strip.text = element_text(size = 22),
+    legend.text = element_text(size=16), 
+    legend.title = element_text(size=16),
+    legend.position = c(0.9, 0.9)
+  )
+}
+
+theme_pubrpaper = function() {
+  # theme_pubr() + 
+  theme(
+    panel.background = element_rect(fill = "white"),
+    legend.background = element_rect(fill = "white"),
+    legend.key = element_rect(fill = "transparent", colour = "transparent"),
+    legend.position = c(0.9, 0.9),
+    panel.grid.minor = element_line(colour = "grey95"),
+    panel.grid.major = element_line(colour = "grey95"), 
+    panel.ontop = F,
+  )
+}
+
+
+format_anova = function(.data, p.col = "Pr(>F)", show_marginal=F) {
+  
+    cutpoints <- if (show_marginal) {
+      c(0, 0.001, 0.01, 0.05, 0.1, 1)
+    } else {
+      c(0, 0.001, 0.01, 0.05, 1)
+    }
+    
+    symbols <- if (show_marginal) {
+      # c("***", "**", "*", "\u2020", "")
+      c("***", "**", "*", ".", "")
+    } else {
+      c("***", "**", "*", "")
+    }
+  
+  # Perform the operations
+  result <- .data %>% 
+    as.data.frame() %>% 
+    tibble::rownames_to_column("Factor") %>% 
+    add_significance(p.col = p.col, cutpoints = cutpoints, symbols = symbols)
+  return(result)
+}
+
+fmt_pvalue = function(data, cols = c("p.value", "p.value.adj"), decimals = 3, threshold = 0.001) {
+  data %>% 
+    gt() %>% 
+    fmt_number(
+      # columns = all_of(cols),
+      decimals = decimals
+    ) %>% 
+    text_transform(
+      locations = cells_body(
+        columns = all_of(cols),
+        rows = if(length(cols) == 1) {
+          get(cols) < threshold
+        } else {
+          eval(parse(text = paste(cols, "<", threshold, collapse = " | ")))
+        }
+      ),
+      fn = function(x) ifelse(as.numeric(x) < threshold, paste0("<", threshold), x)
+    ) %>% 
+    as.data.frame()
+}
+
+
+preprocess_homonym_rating = function(fname){
+  df = readxl::read_excel(str_glue("{dir_behav}/{fname}"))
+  this_sbjcode = str_split(fname, '-')[[1]][[2]]
+  
+  df_pre = df %>% filter(Running_Trial == "Explist") %>% select(Subject, Condition, Word, Sense, Context, POSWord, POSSent, Stimulus_OnsetDelay, Stimulus_RT, Stimulus_RESP, Trial)
+  
+  df_pre$Condition = factor(df_pre$Condition, levels=c(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16))
+  df_pre$Sense = factor(df_pre$Sense, levels=c("Same", "Different"))
+  df_pre$Context = factor(df_pre$Context, levels=c("Same", "Different"))
+  df_pre$POSWord = factor(df_pre$POSWord, levels=c("Same", "Different"))
+  df_pre$POSSent = factor(df_pre$POSSent, levels=c("Same", "Different"))
+  # df_pre$Stimulus_RT = df_pre$Stimulus_RT
+  # df_pre = df_pre %>% group_by(Condition) %>% mutate(Stimulus_RTz = scale(Stimulus_RT)[,1])
+  
+  # as.numeric guarantee that the response is truly number. If the participant
+  # did not press faithfully, there might be some unknown string such as "1@1".
+  # Look at the raw data of Subject 28 and 59 for such behaviours
+  df_pre$Stimulus_RESP = as.numeric(df_pre$Stimulus_RESP)
+  df_pre$Trial = df_pre$Trial - 8
+  df_pre$Subject = this_sbjcode
+  return(df_pre %>% ungroup())
+}
+
+```
+
+# Read all relevant dataframe
+```{r}
+dir_data = "~/statistics/data"
+
+df_human_judgement = readRDS(file.path(dir_data, "df_human_judgement_preprocessed.RDS"))
+df_human_acc = readRDS(file.path(dir_data, "df_human_acc.RDS"))
+df_human_acc_bycond = readRDS(file.path(dir_data, "df_human_acc_bycond.RDS"))
+
+df_llm_judgement = readRDS(file.path(dir_data, "df_llm_judgement.RDS"))
+df_llm_judgement = df_llm_judgement %>% mutate(surprisal=-log(prob_norm))
+
+df_llm_judgement_sum = readRDS(file.path(dir_data, "df_llm_judgement_sum.RDS"))
+df_llm_judgement_sum = df_llm_judgement_sum %>% mutate(surprisal=-log(Correct))
+
+df_llm_judgement_sum_acc = readRDS(file.path(dir_data, "df_llm_judgement_sum_acc.RDS"))
+df_llm_judgement_sum_acc_bycond = readRDS(file.path(dir_data, "df_llm_judgement_sum_acc_bycond.RDS"))
+
+df_llm_entropy = readRDS(file.path(dir_data, "df_llm_entropy.RDS"))
+```
+
+# Section 4.2: Accuracy
+```{r}
+
+df_acc_combined = bind_rows(df_human_acc %>% ungroup() %>% select(n, Per) %>% summarize_all(mean) %>% mutate(model="Human", IsCorrect=T), df_llm_judgement_sum_acc)
+
+df_acc_combined = df_acc_combined %>% mutate(isHuman = ifelse(model=="Human", "Human", "Model"))
+
+plot_acc_sum = ggbarplot(df_acc_combined, x="model", y="Per", color="isHuman") + theme_pubrpaper() + theme(axis.text.x = element_text(angle=45, hjust=1, size=8), legend.title=element_blank(), legend.position=c(0.9, 1)) + xlab("") + ylab("Accuracy (%)") + scale_color_nejm() + ggtitle("Accuracy")
+
+ggsave("plot_acc_sum.png", plot_acc_sum, units="cm", width = 16, height=9)
+
+```
+
+# Section 4.3: Human RT model
+```{r}
+list_cutpoints = c(0, 0.001, 0.01, 0.05, 1)
+list_symbols = c("***", "**", "*", "ns")
+
+lme_human_00 = lmer(log_RT ~ Sense*Context*POSWord + Trial + (1|Subject) + (1|Word), df_human_judgement %>% filter(Correctness=="Correct"))
+lme_human_01 = lmer(log_RT ~ Sense*Context*POSWord + Trial + AoA + Word_logW + Word_logW_CD + Word_W_million + CLD_Frequency + PMI + PSPMI + TScore + PSTScore + EntropyCharacterFrequencies + (1|Subject) + (1|Word), df_human_judgement %>% filter(Correctness=="Correct"))
+
+lme_human_01_step = attr(step(lme_human_01), "model")
+lme_human_model = lme_human_01_step
+```
+
+The Type III ANOVA results of the human model:
+```{r}
+anova(lme_human_model) %>% format_anova() %>% gt() %>% fmt_number(decimals=3) %>% tab_header("Type III ANOVA results (LLM model)")
+
+anova_res_lme_human_model = anova(lme_human_model) %>% format_anova()
+
+# Generate the latex table
+this_xtable = xtable(anova_res_lme_human_model %>% fmt_pvalue(cols = c("Pr(>F)")) %>% mutate(p_latex = paste0("$", `Pr(>F)`, "^{", `Pr(>F).signif`, "}$")) %>% select(-`Pr(>F)`, -`Pr(>F).signif`))
+
+print.xtable(this_xtable, sanitize.text.function = identity, include.rownames = F)
+
+```
+
+From the anova results, it can be seen that there are significant 3-way interactions between sense, context and POS. Two of the psycholinguistic variables, AoA and PSPMI were also significant predictors. 
+
+To do the post-hoc analysis, we will look at how the Context:POS effect differ between senses.
+```{r}
+emm_human_model = readRDS(file.path(dir_data, "emm_human_backward.RDS"))
+```
+
+Look at how the Context:POS effect differ between senses.
+```{r}
+emm_human_model %>% contrast(interaction="pairwise", by="Sense") %>% as_tibble()
+```
+
+```{r}
+
+plot(emmeans(emm_human_model, ~ Context | POSWord, at = list(Sense = "Different")))
+pairs(emmeans(emm_human_model, ~ Context | POSWord, at = list(Sense = "Different"))) %>% as_tibble()
+# emmip(emmeans(emm_human_model, ~ Context | POSWord, at = list(Sense = "Different")), ~ Context | POSWord)
+
+pairs(emmeans(emm_human_model, ~ Context | POSWord, at = list(Sense = "Same"))) %>% as_tibble()
+
+# HOW COME THESE TWO ARE THE SAME???
+
+emmip(emmeans(emm_human_model, ~Context | POSWord | Sense), ~Context*POSWord | Sense)
+
+```
+
+same-POSWord: same-context = diff-context
+diff-POSWord: same-context > diff-context
+
+```{r}
+plot(emmeans(emm_human_model, ~ POSWord | Context, at = list(Sense = "Different")))
+pairs(emmeans(emm_human_model, ~ POSWord | Context, at = list(Sense = "Different"))) %>% as_tibble()
+# emmip(emmeans(emm_human_model, ~ POSWord | Context, at = list(Sense = "Different")), ~ POSWord | Context)
+```
+
+same-context: same-POSWord < diff-POSWord
+diff-context: same-POSWord = diff-POSWord
+
+# Section 4.4: LLM model
+
+## Qwen3-4B-Base
+```{r}
+list_cutpoints = c(0, 0.001, 0.01, 0.05, 1)
+list_symbols = c("***", "**", "*", "ns")
+model_name = "Qwen3-4B-Base"
+
+lme_4b_00 = lmer(surprisal ~ Sense*Context*POSWord + (1|Word), df_llm_judgement_sum %>% filter(model==model_name, IsCorrect==T))
+lme_4b_01 = lmer(surprisal ~ Sense*Context*POSWord + AoA + Word_logW + Word_logW_CD + Word_W_million + CLD_Frequency + PMI + PSPMI + TScore + PSTScore + EntropyCharacterFrequencies + (1|Word), df_llm_judgement_sum %>% filter(model==model_name, IsCorrect==T))
+
+lme_4b_01_step = attr(step(lme_4b_01), "model")
+lme_4b_model = lme_4b_01_step
+```
+
+The Type III ANOVA results of the human model:
+```{r}
+Anova(lme_4b_model, test.statistic="F", type=3) %>% format_anova() %>% gt() %>% fmt_number(decimals=3) %>% tab_header("Type III ANOVA results (Qwen3-4B-Base)")
+
+anova_res_lme_4b_model = Anova(lme_4b_model, test.statistic="F", type=3) %>% format_anova() %>% as_tibble() %>% head(7)
+
+# Generate the latex table
+this_xtable = xtable(anova_res_lme_4b_model %>% fmt_pvalue(cols = c("Pr(>F)")) %>% mutate(p_latex = paste0("$", `Pr(>F)`, "^{", `Pr(>F).signif`, "}$")) %>% select(-`Pr(>F)`, -`Pr(>F).signif`))
+
+print.xtable(this_xtable, sanitize.text.function = identity, include.rownames = F)
+
+```
+
+From the ANOVA results we can see that there was only significant interaction between Sense and Context, but no POSWord effect.
+
+## Qwen3-8B-Base
+
+```{r}
+list_cutpoints = c(0, 0.001, 0.01, 0.05, 1)
+list_symbols = c("***", "**", "*", "ns")
+model_name = "Qwen3-8B-Base"
+
+lme_8b_00 = lmer(surprisal ~ Sense*Context*POSWord + (1|Word), df_llm_judgement_sum %>% filter(model==model_name, IsCorrect==T))
+lme_8b_01 = lmer(surprisal ~ Sense*Context*POSWord + AoA + Word_logW + Word_logW_CD + Word_W_million + CLD_Frequency + PMI + PSPMI + TScore + PSTScore + EntropyCharacterFrequencies + (1|Word), df_llm_judgement_sum %>% filter(model==model_name, IsCorrect==T))
+
+lme_8b_01_step = attr(step(lme_8b_01), "model")
+lme_8b_model = lme_8b_01_step
+```
+
+The Type III ANOVA results of the 8B model:
+```{r}
+Anova(lme_8b_model, test.statistic="F", type=3) %>% format_anova() %>% gt() %>% fmt_number(decimals=3) %>% tab_header("Type III ANOVA results (Qwen3-8B-Base)")
+
+anova_res_lme_8b_model = Anova(lme_8b_model, test.statistic="F", type=3) %>% format_anova() %>% as_tibble() %>% head(9)
+
+# Generate the latex table
+this_xtable = xtable(anova_res_lme_8b_model %>% fmt_pvalue(cols = c("Pr(>F)")) %>% mutate(p_latex = paste0("$", `Pr(>F)`, "^{", `Pr(>F).signif`, "}$")) %>% select(-`Pr(>F)`, -`Pr(>F).signif`))
+
+print.xtable(this_xtable, sanitize.text.function = identity, include.rownames = F)
+
+
+
+```
+Interaction?
+```{r}
+emmeans(lme_8b_model, ~POSWord*Context, by="Sense") %>% contrast(interaction="pairwise") %>% as_tibble()
+
+```
+We can see that the POSWord:Context interaction is only significant in the same-sense condition.
+
+We then proceed to tease apart of the two way interaction only in the same-sense condition
+
+```{r}
+plot(emmeans(lme_8b_model, ~ Context | POSWord, at = list(Sense = "Same")))
+pairs(emmeans(lme_8b_model, ~ Context | POSWord, at = list(Sense = "Same"))) %>% as_tibble()
+```
+
+same-POSWord: same-context < diff-context
+diff-POSWord: same-context < diff-context
+
+The interaction effect was not originated from here.
+
+```{r}
+plot(emmeans(lme_8b_model, ~ POSWord | Context, at = list(Sense = "Same")))
+pairs(emmeans(lme_8b_model, ~ POSWord | Context, at = list(Sense = "Same")))
+```
+
+same-context: same-POS < diff-POS (m.s.)
+diff-context: same-POS > diff-POS (m.s.)
+
+The significant interaction between context and POS was likely due to the opposite direction of the POS effect in same or different context.
+
+# Section 4.5: Comparison between Human and 8B model on POS:Context
+```{r}
+plot_human_samesense_context_by_POS = emmip(emmeans(emm_human_model, ~ Context*POSWord, at = list(Sense = "Same")), ~ POSWord | Context, CIs=T, plotit = T) + theme_pubrpaper()
+
+plot_human_diffsense_context_by_POS = emmip(emmeans(emm_human_model, ~ Context*POSWord, at = list(Sense = "Different")), ~ POSWord | Context, CIs=T, plotit = T) + theme_pubrpaper()
+
+plot_8b_samesense_context_by_POS = emmip(emmeans(lme_8b_model, ~Context*POSWord, at = list(Sense = "Same")), ~ POSWord | Context, CIs = T, plotit = T) + theme_pubrpaper()
+
+plot_8b_diffsense_context_by_POS = emmip(emmeans(lme_8b_model, ~Context*POSWord, at = list(Sense = "Different")), ~ POSWord | Context, CIs = T, plotit = T) + theme_pubrpaper()
+```
+
+## POS effect by Context
+```{r}
+
+df_human_emm = emmip(emmeans(emm_human_model, ~ Context*POSWord | Sense), ~ POSWord | Context | Sense, plotit = FALSE, CIs=T)
+
+df_human_samesense_context_by_POS = df_human_emm %>% filter(Sense=="Same")
+
+# df_human_samesense_context_by_POS = emmip(emmeans(emm_human_model, ~ Context*POSWord, at = list(Sense = "Same")), ~ POSWord | Context, CIs=T, plotit = F)
+
+plot_human_samesense_context_by_POS = ggplot(df_human_samesense_context_by_POS, aes(x=POSWord, y=yvar)) + geom_point(aes(color=Context)) + geom_line(aes(group=Context, color=Context)) + geom_errorbar(aes(group=Context, ymin=LCL, ymax=UCL, color=Context), width=0.1, alpha=0.5) + facet_wrap(~Context, labeller = labeller(Context=c("Same" = "Same Context", "Different"="Different Context"))) + theme_pubrpaper() + xlab("POS") + ylab("log(RT)") + labs(title="Same Sense") + scale_color_nejm() + theme(legend.position = "none")
+
+df_human_diffsense_context_by_POS = df_human_emm %>% filter(Sense=="Different")
+
+# df_human_diffsense_context_by_POS = emmip(emmeans(emm_human_model, ~ Context*POSWord, at = list(Sense = "Different")), ~ POSWord | Context, CIs=T, plotit = F)
+
+plot_human_diffsense_context_by_POS = ggplot(df_human_diffsense_context_by_POS, aes(x=POSWord, y=yvar)) + geom_point(aes(color=Context)) + geom_line(aes(group=Context, color=Context)) + geom_errorbar(aes(group=Context, ymin=LCL, ymax=UCL, color=Context), width=0.1, alpha=0.5) + facet_wrap(~Context, labeller = labeller(Context=c("Same" = "Same Context", "Different"="Different Context"))) + theme_pubrpaper() + xlab("POS") + ylab("log(RT)") + labs(title="Different Sense") + scale_color_nejm() + theme(legend.position = "none")
+
+df_8b_samesense_context_by_POS = emmip(emmeans(lme_8b_model, ~Context*POSWord, at = list(Sense = "Same")), ~ POSWord | Context, CIs = T, plotit = F)
+
+plot_8b_samesense_context_by_POS = ggplot(df_8b_samesense_context_by_POS, aes(x=POSWord, y=yvar)) + geom_point(aes(color=Context)) + geom_line(aes(group=Context, color=Context)) + geom_errorbar(aes(group=Context, ymin=LCL, ymax=UCL, color=Context), width=0.1, alpha=0.5) + facet_wrap(~Context, labeller = labeller(Context=c("Same" = "Same Context", "Different"="Different Context"))) + theme_pubrpaper() + xlab("POS") + ylab("Surprisal") + labs(title="Same Sense") + scale_color_nejm() + theme(legend.position="none")
+
+df_8b_diffsense_context_by_POS = emmip(emmeans(lme_8b_model, ~Context*POSWord, at = list(Sense = "Different")), ~ POSWord | Context, CIs = T, plotit = F)
+
+plot_8b_diffsense_context_by_POS = ggplot(df_8b_diffsense_context_by_POS, aes(x=POSWord, y=yvar)) + geom_point(aes(color=Context)) + geom_line(aes(group=Context, color=Context)) + geom_errorbar(aes(group=Context, ymin=LCL, ymax=UCL, color=Context), width=0.1, alpha=0.5) + facet_wrap(~Context, labeller = labeller(Context=c("Same" = "Same Context", "Different"="Different Context"))) + theme_pubrpaper() + xlab("POS") + ylab("Surprisal") + labs(title="Different Sense") + scale_color_nejm() + theme(legend.position="none")
+# 
+# p1 = plot_human_samesense_context_by_POS + plot_human_diffsense_context_by_POS + plot_annotation("Context effect by POS (Human)")
+# 
+# p2 = plot_8b_samesense_context_by_POS + plot_8b_diffsense_context_by_POS + plot_annotation("Context effect by POS (Qwen3-8B-Base)")
+# 
+# plot_context_by_POS = wrap_plots(p1, p2, ncol=1, nrow=2) + plot_annotation(tag_levels="A", title="Context effect by POS")
+
+plot_context_by_POS = wrap_plots(plot_human_samesense_context_by_POS, plot_8b_samesense_context_by_POS, plot_human_diffsense_context_by_POS, plot_8b_diffsense_context_by_POS, nrow=4, ncol=1) 
+# + plot_annotation("POS effect by Context")
+
+```
+
+## Context effect by POS
+```{r}
+
+df_human_emm = emmip(emmeans(emm_human_model, ~ Context*POSWord | Sense), ~ POSWord | Context | Sense, plotit = FALSE, CIs=T)
+
+df_human_samesense_POS_by_context = df_human_emm %>% filter(Sense=="Same")
+
+
+# df_human_samesense_POS_by_context = emmip(emmeans(emm_human_model, ~ Context*POSWord, at = list(Sense = "Same")), ~ Context | POSWord, CIs=T, plotit = F)
+
+plot_human_samesense_POS_by_context = ggplot(df_human_samesense_POS_by_context, aes(x=Context, y=yvar)) + geom_point(aes(color=POSWord)) + geom_line(aes(group=POSWord, color=POSWord)) + geom_errorbar(aes(group=POSWord, ymin=LCL, ymax=UCL, color=POSWord), width=0.1, alpha=0.5) + facet_wrap(~POSWord, labeller = labeller(POSWord=c("Same" = "Same POS", "Different"="Different POS"))) + theme_pubrpaper() + xlab("Context") + ylab("log(RT)") + labs(title="Same Sense") + scale_color_nejm() + theme(legend.position = "none")
+
+df_human_diffsense_POS_by_context = df_human_emm %>% filter(Sense=="Different")
+
+# df_human_diffsense_POS_by_context = emmip(emmeans(emm_human_model, ~ Context*POSWord, at = list(Sense = "Different")), ~ Context | POSWord, CIs=T, plotit = F)
+
+plot_human_diffsense_POS_by_context = ggplot(df_human_diffsense_POS_by_context, aes(x=Context, y=yvar)) + geom_point(aes(color=POSWord)) + geom_line(aes(group=POSWord, color=POSWord)) + geom_errorbar(aes(group=POSWord, ymin=LCL, ymax=UCL, color=POSWord), width=0.1, alpha=0.5) + facet_wrap(~POSWord, labeller = labeller(POSWord=c("Same" = "Same POS", "Different"="Different POS"))) + theme_pubrpaper() + xlab("Context") + ylab("log(RT)") + labs(title="Different Sense") + scale_color_nejm() + theme(legend.position = "none")
+
+# 8b model
+df_8b_samesense_POS_by_context = emmip(emmeans(lme_8b_model, ~ Context*POSWord, at = list(Sense = "Same")), ~ Context | POSWord, CIs=T, plotit = F)
+
+plot_8b_samesense_POS_by_context = ggplot(df_8b_samesense_POS_by_context, aes(x=Context, y=yvar)) + geom_point(aes(color=POSWord)) + geom_line(aes(group=POSWord, color=POSWord)) + geom_errorbar(aes(group=POSWord, ymin=LCL, ymax=UCL, color=POSWord), width=0.1, alpha=0.5) + facet_wrap(~POSWord, labeller = labeller(POSWord=c("Same" = "Same POS", "Different"="Different POS"))) + theme_pubrpaper() + xlab("Context") + ylab("Surprisal") + labs(title="Same Sense") + scale_color_nejm() + theme(legend.position = "none")
+
+df_8b_diffsense_POS_by_context = emmip(emmeans(lme_8b_model, ~ Context*POSWord, at = list(Sense = "Different")), ~ Context | POSWord, CIs=T, plotit = F)
+
+plot_8b_diffsense_POS_by_context = ggplot(df_8b_diffsense_POS_by_context, aes(x=Context, y=yvar)) + geom_point(aes(color=POSWord)) + geom_line(aes(group=POSWord, color=POSWord)) + geom_errorbar(aes(group=POSWord, ymin=LCL, ymax=UCL, color=POSWord), width=0.1, alpha=0.5) + facet_wrap(~POSWord, labeller = labeller(POSWord=c("Same" = "Same POS", "Different"="Different POS"))) + theme_pubrpaper() + xlab("Context") + ylab("Surprisal") + labs(title="Different Sense") + scale_color_nejm() + theme(legend.position = "none")
+
+# p3 = plot_human_samesense_POS_by_context + plot_human_diffsense_POS_by_context + plot_annotation("POS effect by Context (Human)")
+# 
+# p4 = plot_8b_samesense_POS_by_context + plot_8b_diffsense_POS_by_context + plot_annotation("POS effect by Context (Qwen3-8B-Base)")
+
+# plot_POS_by_context = wrap_plots(p3, p4, ncol=1, nrow=2) + plot_annotation(tag_levels="A", title="POS effect by Context")
+
+plot_POS_by_context = wrap_plots(plot_human_samesense_POS_by_context, plot_8b_samesense_POS_by_context, plot_human_diffsense_POS_by_context, plot_8b_diffsense_POS_by_context, nrow=4, ncol=1) 
+
+# + plot_annotation("Context effect by POS")
+
+# ggsave(filename="plot_POS_by_context.png", plot=plot_POS_by_context, units="cm", width=24, height=9)
+```
+
+```{r}
+plot_1 = wrap_elements(plot_context_by_POS + plot_annotation(tag_levels = "A")) + ggtitle("POS effect by Context")
+
+plot_1 = wrap_elements(plot_context_by_POS + plot_annotation(tag_levels = "A"))
+
+plot_2 = wrap_elements(plot_POS_by_context + plot_layout(tag_level = "new") + plot_annotation(tag_levels=list(c("E", "F", "G", "H")))) + ggtitle("Context effect by POS")
+
+plot_2 = wrap_elements(plot_POS_by_context + plot_layout(tag_level = "new") + plot_annotation(tag_levels=list(c("E", "F", "G", "H"))))
+
+plot_2way_interaction = plot_1 | plot_2
+
+ggsave(filename = "plot_2way_interaction.png", plot=plot_2way_interaction, width=24, height=22, unit="cm")
+
+```
+
+## Tables of all post-hoc tests
+```{r}
+
+list_cutpoints = c(0, 0.001, 0.01, 0.05, 1)
+list_symbols = c("***", "**", "*", "")
+
+plot_2way_interaction = ggarrange(plot_context_by_POS, plot_POS_by_context)
+ggsave(filename = "plot_2way_interaction.png", plot=plot_2way_interaction, width=24, height=24, unit="cm")
+
+# Context effect by POS
+tab_8b_context = pairs(emmeans(lme_8b_model, ~ Context | POSWord | Sense)) %>% as_tibble() %>% rename(`Context effect`=contrast) %>% mutate(Agent = "Qwen3-8B-Base") %>% select(Agent, everything())
+
+tab_human_context = emmeans(emm_human_model, ~ Context | POSWord | Sense) %>% pairs() %>% as_tibble() %>% rename(`Context effect`=contrast) %>% mutate(Agent="Human") %>% select(Agent, everything())
+
+# POS effect by Context
+tab_8b_pos = pairs(emmeans(lme_8b_model, ~ POSWord | Context | Sense)) %>% as_tibble() %>% rename(`POS effect`=contrast) %>% mutate(Agent = "Qwen3-8B-Base") %>% select(Agent, everything())
+
+tab_human_pos = emmeans(emm_human_model, ~ POSWord | Context | Sense) %>% pairs() %>% as_tibble() %>% rename(`POS effect`=contrast) %>% mutate(Agent = "Human") %>% select(Agent, everything())
+
+
+tab_context_effect_by_pos = bind_rows(tab_human_context, tab_8b_context)
+
+tab_pos_effect_by_context = bind_rows(tab_human_pos, tab_8b_pos)
+
+tab_context_effect_by_pos = tab_context_effect_by_pos %>% add_significance(p.col = "p.value", cutpoints = list_cutpoints, symbols=list_symbols) %>% fmt_pvalue(cols="p.value") %>% mutate(p_latex = paste0("$", `p.value`, "^{", `p.value.signif`, "}$")) %>% select(-p.value, -p.value.signif)
+
+print.xtable(xtable(tab_context_effect_by_pos), sanitize.text.function = identity, include.rownames = F)
+
+tab_pos_effect_by_context = tab_pos_effect_by_context %>% add_significance(p.col = "p.value", cutpoints = list_cutpoints, symbols=list_symbols) %>% fmt_pvalue(cols="p.value") %>% mutate(p_latex = paste0("$", `p.value`, "^{", `p.value.signif`, "}$")) %>% select(-p.value, -p.value.signif)
+
+print.xtable(xtable(tab_pos_effect_by_context), sanitize.text.function = identity, include.rownames = F)
+
+
+
+```
+
+
+
+# Section 5: Modeling RT with LLM-derived metrics
+
+## Surprisal + entropy (Qwen3-4B-Base)
+```{r}
+list_cutpoints = c(0, 0.001, 0.01, 0.05, 1)
+list_symbols = c("***", "**", "*", "ns")
+
+model_name = "Qwen3-4B-Base"
+df_entropy = df_llm_entropy %>% filter(model==model_name)
+df_merge = left_join(df_human_judgement, df_llm_judgement %>% filter(model==model_name))
+df_merge = left_join(df_merge, df_llm_entropy %>% filter(model==model_name))
+
+lme01 = lmer(log_RT ~ Sense*Context*POSWord + Trial + (1|Subject) + (1|Word), df_merge %>% filter(Correctness=="Correct"))
+lme011 = lmer(log_RT ~ Sense*Context*POSWord + Trial + AoA + Word_logW + Word_logW_CD + Word_W_million + CLD_Frequency + PMI + PSPMI + TScore + PSTScore + EntropyCharacterFrequencies + (1|Subject) + (1|Word), df_merge %>% filter(Correctness=="Correct"))
+
+lme011_step = attr(step(lme011), "model")
+
+lme021 = update(lme011_step, . ~ . + surprisal)
+lme022 = update(lme021, . ~ . + entropy_z)
+lme022_step = attr(step(lme022), "model")
+lme_human_4b_model = lme022_step
+
+anova_res = anova(lme01, lme011_step, lme022_step)
+anova_res = anova_res %>% as.data.frame() %>% rownames_to_column("fitted") %>% mutate(model=model_name) %>% add_significance(p.col = "Pr(>Chisq)", cutpoints = list_cutpoints, symbols=list_symbols) %>% select(model, everything())
+
+```
+
+Type-III anova results
+```{r}
+anova(lme_human_4b_model) %>% format_anova() %>% gt() %>% fmt_number(decimals=3) %>% tab_header("Type III ANOVA results (Human + Qwen3-4B-Base)")
+
+anova_res_lme_human_4b_model = anova(lme_human_4b_model) %>% format_anova()
+
+# Generate the latex table
+this_xtable = xtable(anova_res_lme_human_4b_model %>% fmt_pvalue(cols = c("Pr(>F)")) %>% mutate(p_latex = paste0("$", `Pr(>F)`, "^{", `Pr(>F).signif`, "}$")) %>% select(-`Pr(>F)`, -`Pr(>F).signif`))
+
+print.xtable(this_xtable, sanitize.text.function = identity, include.rownames = F)
+
+```
+
+## Surprisal + entropy (Qwen3-8B-Base)
+```{r}
+list_cutpoints = c(0, 0.001, 0.01, 0.05, 1)
+list_symbols = c("***", "**", "*", "ns")
+
+model_name = "Qwen3-8B-Base"
+df_entropy = df_llm_entropy %>% filter(model==model_name)
+df_merge = left_join(df_human_judgement, df_llm_judgement %>% filter(model==model_name))
+df_merge = left_join(df_merge, df_llm_entropy %>% filter(model==model_name))
+
+lme01 = lmer(log_RT ~ Sense*Context*POSWord + Trial + (1|Subject) + (1|Word), df_merge %>% filter(Correctness=="Correct"))
+lme011 = lmer(log_RT ~ Sense*Context*POSWord + Trial + AoA + Word_logW + Word_logW_CD + Word_W_million + CLD_Frequency + PMI + PSPMI + TScore + PSTScore + EntropyCharacterFrequencies + (1|Subject) + (1|Word), df_merge %>% filter(Correctness=="Correct"))
+
+lme011_step = attr(step(lme011), "model")
+
+lme021 = update(lme011_step, . ~ . + surprisal)
+lme022 = update(lme021, . ~ . + entropy_z)
+lme022_step = attr(step(lme022), "model")
+lme_human_8b_model = lme022_step
+
+anova_res = anova(lme01, lme011_step, lme022_step)
+anova_res = anova_res %>% as.data.frame() %>% rownames_to_column("fitted") %>% mutate(model=model_name) %>% add_significance(p.col = "Pr(>Chisq)", cutpoints = list_cutpoints, symbols=list_symbols) %>% select(model, everything())
+
+```
+
+Type-III anova results
+```{r}
+anova(lme_human_8b_model) %>% format_anova() %>% gt() %>% fmt_number(decimals=3) %>% tab_header("Type III ANOVA results (Human + Qwen3-8B-Base)")
+
+anova_res_lme_human_8b_model = anova(lme_human_8b_model) %>% format_anova()
+
+# Generate the latex table
+this_xtable = xtable(anova_res_lme_human_8b_model %>% fmt_pvalue(cols = c("Pr(>F)")) %>% mutate(p_latex = paste0("$", `Pr(>F)`, "^{", `Pr(>F).signif`, "}$")) %>% select(-`Pr(>F)`, -`Pr(>F).signif`))
+
+print.xtable(this_xtable, sanitize.text.function = identity, include.rownames = F)
+
+```
+
+## Angular similarity (Qwen3-4B-Base) 
+
+```{r}
+df_angsim = readRDS(file.path(dir_data, "df_angsim.RDS"))
+
+model_name = "Qwen3-4B-Base"
+df_entropy = df_llm_entropy %>% filter(model==model_name)
+df_merge = left_join(df_human_judgement, df_llm_judgement %>% filter(model==model_name))
+df_merge = left_join(df_merge, df_llm_entropy %>% filter(model==model_name))
+
+df_merge = left_join(df_merge, df_angsim %>% filter(model=="Qwen3-4B-Base") %>% select(Word, Condition, layer, layer_rel, cos_sim, angle, angsim), by=c("Word", "Condition"))
+
+df_merge_4b = df_merge
+df_merge_4b = df_merge_4b %>% rename(surprisal_4b = surprisal, entropy_z_4b = entropy_z, entropy_4b = entropy)
+
+# To fit a LME of each layer and obtain 
+fit_layerwise_chisq = function(this_layer){
+  lme_step = lmer(log_RT ~ Sense + Context + POSWord + Trial + AoA + PSPMI + (1 |  
+    Subject) + (1 | Word) + surprisal + Sense:Context + Sense:POSWord +  
+    Context:POSWord + Sense:Context:POSWord, df_merge %>% filter(Correctness == "Correct", layer==this_layer))
+  
+  lme_step_angsim = update(lme_step, . ~ . + angsim)
+  # lme021_step = attr(step(lme021), "model")
+  
+  df_chisq_test = anova(lme_step, lme_step_angsim) %>% as.data.frame() %>% rownames_to_column("Model") %>% mutate(layer=this_layer)
+  # return(lme021_step)
+  return(df_chisq_test)
+}
+
+# To fit a LME for each layer
+fit_layerwise_model = function(this_layer){
+  lme_step = lmer(log_RT ~ Sense + Context + POSWord + Trial + AoA + PSPMI + (1 |  
+    Subject) + (1 | Word) + surprisal + Sense:Context + Sense:POSWord +  
+    Context:POSWord + Sense:Context:POSWord, df_merge %>% filter(Correctness == "Correct", layer==this_layer))
+  
+  lme_step_angsim = update(lme_step, . ~ . + angsim)
+  lme_step_angsim_step = attr(step(lme_step_angsim), "model")
+  
+  # df_chisq_test = anova(lme_step, lme_step_angsim) %>% as.data.frame() %>% rownames_to_column("Model") %>% mutate(layer=this_layer)
+  return(lme_step_angsim_step)
+  # return(df_chisq_test)
+}
+
+list_layer = df_merge %>% filter(!layer == 0) %>% pull(layer) %>% unique()
+
+# list_4b_models = lapply(list_layer, fit_layerwise_model)
+# saveRDS(list_4b_models, file.path(dir_data, "list_4b_models_angsim.RDS"))
+
+list_4b_chisq = lapply(list_layer, fit_layerwise_chisq)
+# saveRDS(list_4b_models, file.path(dir_data, "list_4b_models_angsim_chisq.RDS"))
+```
+
+Plot the chisq value comparing hierarchical models with and without angular similarity computed from each layer
+```{r}
+# Plot chisq value
+df_4b_chisq = bind_rows(list_4b_chisq)
+df_4b_chisq = df_4b_chisq %>% filter(Model=="lme_step_angsim") %>% mutate(is_sig = ifelse(`Pr(>Chisq)`<0.05, T, F))
+
+df_4b_chisq = df_4b_chisq %>% filter(Model=="lme_step_angsim") %>% mutate(Significance = ifelse(`Pr(>Chisq)`<0.05, "p<0.05", "n.s."))
+df_4b_chisq$Significance = factor(df_4b_chisq$Significance, levels=c("p<0.05", "n.s."))
+
+plot_4b_chisq = ggplot(df_4b_chisq, aes(x=layer, y=Chisq)) + geom_point(aes(color=Significance)) + geom_line(linewidth=0.2, alpha=0.5) + theme_pubrpaper() + scale_color_nejm() + ylim(0, 20) + xlab("Layer") + labs(title="Qwen3-4B-Base")
+
+# ggsave(filename="plot_4b_chisq.png", plot=plot_4b_chisq, units="mm", width=180, height=135)
+ggsave(filename="plot_4b_chisq.png", plot=plot_4b_chisq, units="mm", width=135, height=101.25)
+
+```
+
+<!-- Extract fixef from models -->
+<!-- ```{r} -->
+<!-- extract_fixef_from_list = function(this_layer){ -->
+<!--   this_df = fixef(list_4b_models[[this_layer]]) %>% as.data.frame() %>% rownames_to_column("Factor") -->
+<!--   colnames(this_df)[2] = "fixef" -->
+<!--   this_df = this_df %>% mutate(layer=this_layer) -->
+<!--   return(this_df) -->
+<!-- } -->
+<!-- check_angsim_from_list = function(this_layer){ -->
+<!--   have_angsim = "angsim" %in% (fixef(list_4b_models[[this_layer]]) %>% as.data.frame() %>% rownames_to_column("Factor") %>% pull(Factor)) -->
+<!--   this_df = data.frame(layer=this_layer, is_angsim=have_angsim) -->
+<!--   return(this_df) -->
+<!-- } -->
+
+<!-- df_is_angsim_4b = bind_rows(lapply(list_layer, check_angsim_from_list)) -->
+
+<!-- df_fixef_angsim_4b = bind_rows(lapply(list_layer, extract_fixef_from_list)) -->
+
+<!-- ggline(df_fixef_angsim_4b %>% filter(Factor=="angsim"), x="layer", y="fixef") -->
+<!-- ``` -->
+
+## Angular similarity (Qwen3-4B-Base) 
+
+```{r}
+df_angsim = readRDS(file.path(dir_data, "df_angsim.RDS"))
+
+model_name = "Qwen3-8B-Base"
+df_entropy = df_llm_entropy %>% filter(model==model_name)
+df_merge = left_join(df_human_judgement, df_llm_judgement %>% filter(model==model_name))
+df_merge = left_join(df_merge, df_llm_entropy %>% filter(model==model_name))
+
+df_merge = left_join(df_merge, df_angsim %>% filter(model=="Qwen3-8B-Base") %>% select(Word, Condition, layer, layer_rel, cos_sim, angle, angsim), by=c("Word", "Condition"))
+
+df_merge_8b = df_merge
+df_merge_8b = df_merge_8b %>% rename(surprisal_8b = surprisal, entropy_z_8b = entropy_z, entropy_8b = entropy)
+
+list_layer = df_merge %>% filter(!layer == 0) %>% pull(layer) %>% unique()
+
+# list_8b_models = lapply(list_layer, fit_layerwise_model)
+# saveRDS(list_8b_models, file.path(dir_data, "list_8b_models_angsim.RDS"))
+
+list_8b_chisq = lapply(list_layer, fit_layerwise_chisq)
+# saveRDS(list_8b_models, file.path(dir_data, "list_8b_models_angsim_chisq.RDS"))
+```
+
+```{r}
+# Plot chisq value
+df_8b_chisq = bind_rows(list_8b_chisq)
+
+df_8b_chisq = df_8b_chisq %>% filter(Model=="lme_step_angsim") %>% mutate(Significance = ifelse(`Pr(>Chisq)`<0.05, "p<0.05", "n.s."))
+df_8b_chisq$Significance = factor(df_8b_chisq$Significance, levels=c("p<0.05", "n.s."))
+
+plot_8b_chisq = ggplot(df_8b_chisq, aes(x=layer, y=Chisq)) + geom_point(aes(color=Significance)) + geom_line(linewidth=0.2, alpha=0.5) + theme_pubrpaper() + scale_color_nejm() + ylim(0, 20) + xlab("Layer") + labs(title="Qwen3-8B-Base")
+
+# ggsave(filename="plot_8b_chisq.png", plot=plot_8b_chisq, units="mm", width=180, height=135)
+ggsave(filename="plot_8b_chisq.png", plot=plot_8b_chisq, units="mm", width=135, height=101.25)
+```
+
+## Angular similarity (both LLMs) 
+```{r}
+df_merge_both = left_join(df_merge_4b %>% select(Subject, log_RT, Correctness, layer, Condition, Sense, Context, POSWord, Trial, AoA, PSPMI, Word, surprisal_4b, entropy_z_4b), df_merge_8b %>% select(Subject, log_RT, Correctness, layer, Condition, Sense, Context, POSWord, Trial, Word, surprisal_8b, entropy_z_8b))
+```
+
+```{r}
+lme_step = lmer(log_RT ~ Sense + Context + POSWord + Trial + AoA + PSPMI + (1 | Subject) + (1 | Word) + Sense:Context + Sense:POSWord + Context:POSWord + Sense:Context:POSWord, df_merge_both %>% filter(Correctness == "Correct", layer==1))
+  
+lme_step_both = update(lme_step, . ~ . + surprisal_4b + entropy_z_8b)
+
+```
+
+
+
+```{r}
+extract_fixef_from_list_8b = function(this_layer){
+  this_df = fixef(list_8b_models[[this_layer]]) %>% as.data.frame() %>% rownames_to_column("Factor")
+  colnames(this_df)[2] = "fixef"
+  this_df = this_df %>% mutate(layer=this_layer)
+  return(this_df)
+}
+
+check_angsim_from_list_8b = function(this_layer){
+  have_angsim = "angsim" %in% (fixef(list_8b_models[[this_layer]]) %>% as.data.frame() %>% rownames_to_column("Factor") %>% pull(Factor))
+  this_df = data.frame(layer=this_layer, is_angsim=have_angsim)
+  return(this_df)
+}
+
+df_is_angsim_8b = bind_rows(lapply(list_layer, check_angsim_from_list_8b))
+
+df_fixef_angsim_8b = bind_rows(lapply(list_layer, extract_fixef_from_list_8b))
+
+ggline(df_fixef_angsim_8b %>% filter(Factor=="angsim"), x="layer", y="fixef")
+saveRDS(list_8b_models, file.path(dir_data, "list_8b_models_angsim_chisq.RDS"))
+```
+
+
+
+Wrap plots
+```{r}
+plot_chisq = patchwork::wrap_plots(plot_4b_chisq, plot_8b_chisq, ncol=1, nrow=2)
+ggsave(filename = "plot_chisq.png", plot=plot_chisq, units="cm", width=15.4, height=12)
+```
+
+
+
+# Limitations
+
+## Computing earth mover distance
+```{r}
+df_llm_judgement_sum_acc_bycond = readRDS(file.path(dir_data, "df_llm_judgement_sum_acc_bycond.RDS"))
+
+df_human_acc_bycond = readRDS(file.path(dir_data, "df_human_acc_bycond.RDS"))
+
+per_model_8b = df_llm_judgement_sum_acc_bycond %>% filter(model=="Qwen3-8B-Base") %>% pull(Per)
+per_model_4b = df_llm_judgement_sum_acc_bycond %>% filter(model=="Qwen3-4B-Base") %>% pull(Per)
+per_model_1p7b = df_llm_judgement_sum_acc_bycond %>% filter(model=="Qwen3-1.7B-Base") %>% pull(Per)
+
+list_sbj = df_human_acc_bycond$Subject %>% unique()
+
+cal_earthmover = function(sbj){
+  per_sbj = df_human_acc_bycond %>% filter(Subject==sbj) %>% pull(Per)
+  emd_1p7b = emd2d(as.matrix(per_model_1p7b), as.matrix(per_sbj))
+  emd_4b = emd2d(as.matrix(per_model_4b), as.matrix(per_sbj))
+  emd_8b = emd2d(as.matrix(per_model_8b), as.matrix(per_sbj))
+  df = data.frame(Subject=sbj, emd_1p7b=emd_1p7b, emd_4b=emd_4b, emd_8b=emd_8b)
+  return(df)
+}
+per_sbj = df_human_acc_bycond %>% filter(Subject==2) %>% pull(Per)
+
+emd2d(as.matrix(per_model), as.matrix(per_sbj))
+
+df_emd = bind_rows(lapply(list_sbj, cal_earthmover))
+
+df_emd = df_emd %>% mutate(diff = emd_8b - emd_4b) %>% mutate(is_4b_closer = ifelse(diff > 0, T, F))
+
+list_4b_sbj = df_emd %>% filter(is_4b_closer==T) %>% pull(Subject)
+list_8b_sbj = df_emd %>% filter(is_4b_closer==F) %>% pull(Subject)
+```
+
+## Plotting model accuracy by conditions
+```{r}
+
+df_llm_judgement_sum_acc_bycond$Combination = interaction(df_llm_judgement_sum_acc_bycond$Sense, df_llm_judgement_sum_acc_bycond$Context, df_llm_judgement_sum_acc_bycond$POSWord, sep="_")
+
+df_temp = df_llm_judgement_sum_acc_bycond %>% ungroup() %>% group_by(model, Combination, Sense, Context, POSWord) %>% select(n, Per) %>% summarize_all(mean)
+
+# ggbarplot(df_temp %>% filter(model=="Qwen3-0.6B-Base"), x="Sense", y="Per") + facet_wrap(~Context + POSWord, labeller = labeller(Context=c("Same" = "Same Context", "Different"="Different Context"), POSWord=c("Same" = "Same POS", "Different"="Different POS"))) + ggtitle("Qwen3-0.6B-Base")
+# 
+# ggbarplot(df_temp %>% filter(model=="Qwen3-1.7B-Base"), x="Sense", y="Per") + facet_wrap(~Context + POSWord, labeller = labeller(Context=c("Same" = "Same Context", "Different"="Different Context"), POSWord=c("Same" = "Same POS", "Different"="Different POS"))) + ggtitle("Qwen3-1.7B-Base")
+
+plot_acc_qwen3_4b = ggbarplot(df_temp %>% filter(model=="Qwen3-4B-Base"), x="Sense", y="Per") + facet_wrap(~Context + POSWord, labeller = labeller(Context=c("Same" = "Same Context", "Different"="Different Context"), POSWord=c("Same" = "Same POS", "Different"="Different POS"))) + ggtitle("Qwen3-4B-Base") + theme_pubrpaper() + ylab("Accuracy (%)")
+# plot_acc_Qwen3-4B-Base
+
+plot_acc_qwen3_8b = ggbarplot(df_temp %>% filter(model=="Qwen3-8B-Base"), x="Sense", y="Per") + facet_wrap(~Context + POSWord, labeller = labeller(Context=c("Same" = "Same Context", "Different"="Different Context"), POSWord=c("Same" = "Same POS", "Different"="Different POS"))) + ggtitle("Qwen3-8B-Base") + theme_pubrpaper() + ylab("Accuracy (%)")
+
+```
+
+## Plotting human accuracy (select those that is closest to 4b or 8b models)
+```{r}
+
+this_sbj = 21
+df_temp = df_clean_acc_bycond %>% filter(Subject==this_sbj) %>% ungroup() %>% group_by(Combination, Sense, Context, POSWord) %>% select(n, Per) %>% summarize_all(mean)
+
+plot_acc_21 = ggbarplot(df_temp, x="Sense", y="Per") + facet_wrap(~Context + POSWord, labeller = labeller(Context=c("Same" = "Same Context", "Different"="Different Context"), POSWord=c("Same" = "Same POS", "Different"="Different POS"))) + ggtitle(paste("Subject", this_sbj)) + theme_pubrpaper() + ylab("Accuracy (%)")
+
+this_sbj = 52
+df_temp = df_clean_acc_bycond %>% filter(Subject==this_sbj) %>% ungroup() %>% group_by(Combination, Sense, Context, POSWord) %>% select(n, Per) %>% summarize_all(mean)
+
+plot_acc_52 = ggbarplot(df_temp, x="Sense", y="Per") + facet_wrap(~Context + POSWord, labeller = labeller(Context=c("Same" = "Same Context", "Different"="Different Context"), POSWord=c("Same" = "Same POS", "Different"="Different POS"))) + ggtitle(paste("Subject", this_sbj)) + theme_pubrpaper() + ylab("Accuracy (%)")
+
+```
+
+Combining human and model acc by conditions
+```{r}
+plot_acc_human_model_bycond = wrap_plots(plot_acc_qwen3_4b, plot_acc_52, plot_acc_qwen3_8b, plot_acc_21) + plot_annotation(tag_levels = "A")
+
+ggsave("plot_acc_human_model_bycond.png", plot_acc_human_model_bycond, units="cm", width=32, height=20)
+
+```
+
+
+
+

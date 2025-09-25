@@ -125,7 +125,7 @@ preprocess_homonym_rating = function(fname){
 
 # Read all relevant dataframe
 ```{r}
-dir_data = "~/statistics/data"
+dir_data = "statistics/data"
 
 df_human_judgement = readRDS(file.path(dir_data, "df_human_judgement_preprocessed.RDS"))
 df_human_acc = readRDS(file.path(dir_data, "df_human_acc.RDS"))
@@ -443,7 +443,80 @@ print.xtable(xtable(tab_pos_effect_by_context), sanitize.text.function = identit
 
 
 ```
+ 
+## Addition for the camera-ready version (EMNLP2025)
+Trying to make Figure 3 more readable.
 
+```{r}
+
+plot_context_by_POS_v2 = wrap_plots(plot_human_samesense_context_by_POS + labs(title="Human | Same Sense, POS effect"), 
+plot_human_diffsense_context_by_POS + labs(title="Human | Different Sense, POS effect"),
+plot_8b_samesense_context_by_POS + labs(title="Qwen3-8B-Base | Same Sense, POS effect"),
+plot_8b_diffsense_context_by_POS + labs(title="Qwen3-8B-Base | Different Sense, POS effect"), 
+ncol=1, nrow=4)
+
+plot_POS_by_context_v2 = wrap_plots(plot_human_samesense_POS_by_context + labs(title="Human | Same Sense, Context effect"),
+plot_human_diffsense_POS_by_context + labs(title="Human | Different Sense, Context effect"),
+plot_8b_samesense_POS_by_context + labs(title="Qwen3-8B-Base | Same Sense, Context effect"),
+plot_8b_diffsense_POS_by_context + labs(title="Qwen3-8B-Base | Different Sense, Context effect"),
+ncol=1,
+nrow=4)
+
+plot_1_v2 = wrap_elements(plot_context_by_POS_v2 + plot_annotation(tag_levels = "A")) + ggtitle("POS effect by Context") + theme(plot.title = element_text(face = "bold"))
+
+wrap_elements(plot_context_by_POS_v2 + plot_annotation(tag_levels = "A")) + ggtitle("POS effect by Context") + theme(plot.title = element_text(face = "bold", size=16, hjust=0.5))
+
+
+plot_2_v2 = wrap_elements(plot_POS_by_context_v2 + plot_layout(tag_level = "new") + plot_annotation(tag_levels=list(c("E", "F", "G", "H")))) + ggtitle("Context effect by POS")
+
+plot_2way_interaction_v2 = plot_1_v2 | plot_2_v2
+
+```
+
+Plot the distributions of human ratings and LLM ratings (max)
+```{r}
+
+df_llm_judgement_max = df_llm_judgement %>% group_by(model, idx, Word) %>% arrange(desc(prob)) %>% slice(1)
+
+# Response count (max probability)
+df_llm_resp_count = df_llm_judgement_max %>% ungroup() %>% select(model, Stimulus_RESP, Sense) %>% group_by(model, Stimulus_RESP, Sense) %>% count()
+
+ggbarplot(df_llm_resp_count, x="Stimulus_RESP", y="n",color="Sense", position=position_dodge(0.9)) + facet_wrap(~model)
+
+
+df_human_resp_count_avg = df_human_judgement %>% ungroup() %>% group_by(Subject) %>% select(Stimulus_RESP, Sense) %>% group_by(Stimulus_RESP, Sense) %>% count() %>% mutate(n = n/55) %>% mutate(model="Human")
+
+df_all_resp_count = bind_rows(df_llm_resp_count, df_human_resp_count_avg) 
+
+
+plot_all_resp_count = ggbarplot(df_all_resp_count, x="Stimulus_RESP", y="n",color="Sense", position=position_dodge(0.9)) + scale_color_nejm() + facet_wrap(~model) + ylab("Count") + xlab("Response")
+
+ggsave(filename = "plot_all_resp_count.png", plot=plot_all_resp_count, width=24, height=22, unit="cm")
+
+```
+
+Correlation between humans and LLMs?
+
+```{r}
+
+compute_cor_resp = function(model_name, cor_method="pearson"){
+  list_cutpoints = c(0, 0.001, 0.01, 0.05, 1)
+  list_symbols = c("***", "**", "*", "ns")
+  df_resp = left_join(df_human_judgement, df_llm_judgement_max %>% filter(model==model_name) %>% rename(Stimulus_RESP_mdl=Stimulus_RESP))
+  df_resp$Subject = factor(df_resp$Subject)
+  
+  df_cor = correlation::correlation(df_resp %>% ungroup() %>% group_by(Subject), select="Stimulus_RESP", select2="Stimulus_RESP_mdl", method=cor_method) %>% as_tibble() %>% add_significance(p.col = "p", cutpoints = list_cutpoints, symbols=list_symbols) %>% rename(Subject=Group) %>% mutate(model=model_name) %>% select(model, everything())
+  return(df_cor)
+}
+
+list_model = df_llm_judgement$model %>% unique()
+list_cor_resp = lapply(list_model, compute_cor_resp)
+names(list_cor_resp) = list_model
+```
+
+```{r}
+tab_cor_human_llm = bind_rows(list_cor_resp) %>% ungroup() %>% group_by(model) %>% select(r) %>% summarize(mean=mean(r), sd=sd(r))
+```
 
 
 # Section 5: Modeling RT with LLM-derived metrics

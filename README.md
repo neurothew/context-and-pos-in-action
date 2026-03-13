@@ -3,6 +3,14 @@ This repository is the official implementation of the following paper:
 
 Xie Chenwei*, Matthew King-Hang Ma*, Wenbo Wang, and William Shiyuan Wang. 2025. Context and POS in Action: A Comparative Study of Chinese Homonym Disambiguation in Human and Language Models. EMNLP2025.
 
+## Setup
+
+Run the following command from the repository root to create the required folder structure:
+
+```bash
+bash setup.sh
+```
+
 ## Folder structure
 
 ```
